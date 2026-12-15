@@ -1,8 +1,10 @@
 import importlib.metadata as md
+import json
 import sqlite3
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -350,14 +352,23 @@ def test_memory_status_filter_and_safe_mutations(tmp_path, monkeypatch):
     assert Path(superseded['backup']['path']).exists()
 
 
-def test_supersede_creates_embedding_and_sets_consolidated_at(tmp_path):
+def test_supersede_creates_embedding_and_sets_consolidated_at(tmp_path, monkeypatch):
     """Fix defect 1 & 2: supersede should create embedding and pin with consolidated_at."""
+    # mnemosyne is optional and loads a downloaded model, so this stands in for the four
+    # names the dashboard uses from mnemosyne.core.embeddings.
+    monkeypatch.setattr('dashboard_core._embeddings', SimpleNamespace(
+        _DEFAULT_MODEL='test-model',
+        available=lambda: True,
+        embed=lambda texts: [[float(len(text)), 0.5] for text in texts],
+        serialize=json.dumps,
+    ))
     db = tmp_path / 'mnemosyne.db'
     make_db(db)
     store = DashboardStore(db)
+    content = 'New YC preference for local-only memory'
     
     # Supersede an existing memory
-    result = store.supersede_memory('w1', 'New YC preference for local-only memory', importance=0.95)
+    result = store.supersede_memory('w1', content, importance=0.95)
     
     # Check replacement has consolidated_at (defect 2 fix)
     assert result['replacement']['consolidated_at'] is not None
@@ -365,18 +376,10 @@ def test_supersede_creates_embedding_and_sets_consolidated_at(tmp_path):
     
     # Check embedding was created (defect 1 fix)
     with store.connect() as con:
-        row = con.execute("SELECT memory_id FROM memory_embeddings WHERE memory_id = ?", 
-                         (result['replacement_id'],)).fetchone()
-        assert row is not None, "Replacement memory should have embedding row"
-        
-    # Verify the embedding is valid JSON
-    with store.connect() as con:
-        emb_json = con.execute("SELECT embedding_json FROM memory_embeddings WHERE memory_id = ?",
-                              (result['replacement_id'],)).fetchone()[0]
-        import json
-        emb_list = json.loads(emb_json)
-        assert isinstance(emb_list, list)
-        assert len(emb_list) > 0
+        rows = con.execute("SELECT memory_id, embedding_json, model FROM memory_embeddings").fetchall()
+    assert [(row['memory_id'], json.loads(row['embedding_json']), row['model']) for row in rows] == [
+        (result['replacement_id'], [float(len(content)), 0.5], 'test-model'),
+    ]
 
 
 def test_backup_database_is_wal_safe(tmp_path):
@@ -406,10 +409,7 @@ def test_backup_database_is_wal_safe(tmp_path):
     con.commit()
     con.close()
     
-    # Check WAL exists (may or may not depending on checkpoint behavior)
     wal_path = db.with_suffix('.db-wal')
-    wal_existed_before = wal_path.exists()
-    
     store = DashboardStore(db)
     backup_info = store.backup_database()
     
@@ -425,10 +425,11 @@ def test_backup_database_is_wal_safe(tmp_path):
 
 def test_api_health_checks_database(tmp_path, monkeypatch):
     """Fix defect 4: /api/health should actually probe the DB."""
-    from server import Handler, ThreadingHTTPServer
     import json
-    import urllib.request
     import threading
+    import urllib.request
+
+    from server import Handler, ThreadingHTTPServer
     
     db = tmp_path / 'mnemosyne.db'
     make_db(db)
@@ -1128,10 +1129,11 @@ def test_clear_password_keeps_localhost_admin_mode_allowed(tmp_path, monkeypatch
 
 def test_health_check_fails_on_broken_db(tmp_path, monkeypatch):
     """Test that health check returns failure for missing/wrong DB."""
-    from server import Handler, ThreadingHTTPServer
     import json
-    import urllib.request
     import threading
+    import urllib.request
+
+    from server import Handler, ThreadingHTTPServer
     
     # Use a non-existent DB path
     db = tmp_path / 'nonexistent.db'
@@ -1151,7 +1153,7 @@ def test_health_check_fails_on_broken_db(tmp_path, monkeypatch):
     try:
         with urllib.request.urlopen(url, timeout=5) as resp:
             # Should not succeed with 200
-            assert False, f"Expected failure but got status {resp.status}"
+            raise AssertionError(f"Expected failure but got status {resp.status}")
     except urllib.error.HTTPError as exc:
         assert exc.code == 503  # Service unavailable
         data = json.loads(exc.read())
@@ -1163,10 +1165,11 @@ def test_health_check_fails_on_broken_db(tmp_path, monkeypatch):
 
 def test_health_check_fails_on_empty_db(tmp_path, monkeypatch):
     """Test that health check fails on empty database without expected tables."""
-    from server import Handler, ThreadingHTTPServer
     import json
-    import urllib.request
     import threading
+    import urllib.request
+
+    from server import Handler, ThreadingHTTPServer
     
     db = tmp_path / 'empty.db'
     con = sqlite3.connect(db)
@@ -1190,7 +1193,7 @@ def test_health_check_fails_on_empty_db(tmp_path, monkeypatch):
     try:
         with urllib.request.urlopen(url, timeout=5) as resp:
             # Should not succeed with 200
-            assert False, f"Expected failure but got status {resp.status}"
+            raise AssertionError(f"Expected failure but got status {resp.status}")
     except urllib.error.HTTPError as exc:
         assert exc.code == 503  # Service unavailable
         data = json.loads(exc.read())
